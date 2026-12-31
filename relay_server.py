@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""Fluffycorn Relay-Server: verbindet zwei Spieler über einen Raum-Code.
+"""Fluffycorn Relay-Server: verbindet bis zu 4 Spieler über einen Raum-Code.
 
 Nur Python-Standardbibliothek, keine Installation nötig.
 Start:  python3 relay_server.py [Port]     (Standard-Port 8765)
 Auf Render kommt der Port aus der Umgebungsvariable PORT.
 
-Ablauf: Spieler 1 sendet {"type":"create"} und bekommt einen Raum-Code
-(z. B. AB12). Spieler 2 sendet {"type":"join","code":"AB12"}. Danach
-leitet der Server alle {"type":"msg","data":...} Nachrichten an den
-jeweils anderen Spieler im Raum weiter. Mehr macht er nicht – das Spiel
-selbst läuft auf den Geräten der Spieler.
+Ablauf: Spieler 1 (Host) sendet {"type":"create","skin":0} und bekommt
+einen Raum-Code (z. B. AB12) plus seine Spieler-ID. Bis zu 3 weitere
+Spieler senden {"type":"join","code":"AB12","skin":1}; ein 5. Spieler
+wird mit «Raum voll» abgelehnt. Bei jeder Änderung bekommen alle eine
+Lobby-Liste {"type":"lobby","players":[{"id":1,"skin":0,"host":true},...],
+"host_id":1}. Skin-Wechsel in der Lobby: {"type":"update","skin":2}.
+Spiel-Nachrichten {"type":"msg","data":...} gehen an alle anderen im Raum,
+mit "from": <Spieler-ID des Absenders>. Wer geht, löst bei den anderen
+{"type":"peer_left","player_id":...} aus; geht der Host, wird der Spieler
+mit der kleinsten ID neuer Host. Rennen starten/Revanche macht der Host
+selbst über eine msg-Nachricht – der Relay leitet nur weiter. Das Spiel
+läuft auf den Geräten der Spieler. Abwärtskompatibel: alte 2-Spieler-
+Clients bekommen weiterhin created/joined/peer_joined/peer_left/error.
 """
 import base64
 import hashlib
@@ -24,7 +32,8 @@ import threading
 PORT = int(os.environ.get("PORT") or (sys.argv[1] if len(sys.argv) > 1 else 8765))
 # Gut lesbare Zeichen: keine 0/O, 1/I/L Verwechslungen
 CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
-rooms = {}          # code -> [conn_host, conn_guest oder None]
+MAX_PLAYERS = 4
+rooms = {}          # code -> {"players": {id: conn}, "info": {id: {"skin":..}}, "host_id": id}
 rooms_lock = threading.Lock()
 
 
@@ -140,9 +149,34 @@ class WSConn:
             pass
 
 
+
+def _clean_skin(value):
+    return value if isinstance(value, (int, str)) else 0
+
+
+def _players_payload(room):
+    return [
+        {"id": pid, "skin": room["info"].get(pid, {}).get("skin", 0),
+         "host": pid == room["host_id"]}
+        for pid in sorted(room["players"])
+    ]
+
+
+def _broadcast(room, obj, exclude_id=None):
+    for pid, conn in list(room["players"].items()):
+        if pid != exclude_id:
+            conn.send_json(obj)
+
+
+def _lobby_obj(code, room):
+    return {"type": "lobby", "code": code, "host_id": room["host_id"],
+            "players": _players_payload(room)}
+
+
 def handle_client(sock, addr):
     conn = WSConn(sock)
     my_code = None
+    my_id = None
     try:
         conn.handshake()
         print(f"[RELAY] Verbindung von {addr[0]}", flush=True)
@@ -158,48 +192,88 @@ def handle_client(sock, addr):
             if kind == "create" and my_code is None:
                 with rooms_lock:
                     my_code = make_code()
-                    rooms[my_code] = [conn, None]
-                print(f"[RELAY] Raum {my_code} erstellt", flush=True)
-                conn.send_json({"type": "created", "code": my_code})
+                    my_id = 1
+                    rooms[my_code] = {
+                        "players": {1: conn},
+                        "info": {1: {"skin": _clean_skin(msg.get("skin", 0))}},
+                        "host_id": 1,
+                    }
+                    room = rooms[my_code]
+                print(f"[RELAY] Raum {my_code} erstellt (Spieler 1 = Host)", flush=True)
+                conn.send_json({"type": "created", "code": my_code,
+                                "player_id": my_id, "host_id": 1,
+                                "players": _players_payload(room)})
             elif kind == "join" and my_code is None:
                 code = str(msg.get("code", "")).strip().upper()
                 with rooms_lock:
                     room = rooms.get(code)
                     if room is None:
                         error = "Raum nicht gefunden. Code prüfen!"
-                    elif room[1] is not None:
-                        error = "Raum ist schon voll."
+                    elif len(room["players"]) >= MAX_PLAYERS:
+                        error = "Raum voll (max. 4 Spieler)."
                     else:
                         error = None
-                        room[1] = conn
+                        my_id = next(i for i in range(1, MAX_PLAYERS + 1)
+                                     if i not in room["players"])
+                        room["players"][my_id] = conn
+                        room["info"][my_id] = {"skin": _clean_skin(msg.get("skin", 0))}
                         my_code = code
                 if error:
                     print(f"[RELAY] Beitritt abgelehnt ({code}): {error}", flush=True)
                     conn.send_json({"type": "error", "message": error})
                 else:
-                    print(f"[RELAY] Raum {code}: Freund beigetreten", flush=True)
-                    conn.send_json({"type": "joined", "code": code})
-                    room[0].send_json({"type": "peer_joined", "code": code})
+                    print(f"[RELAY] Raum {code}: Spieler {my_id} beigetreten "
+                          f"({len(room['players'])}/{MAX_PLAYERS})", flush=True)
+                    conn.send_json({"type": "joined", "code": code,
+                                    "player_id": my_id, "host_id": room["host_id"],
+                                    "players": _players_payload(room)})
+                    _broadcast(room, {"type": "peer_joined", "code": code,
+                                      "player_id": my_id, "host_id": room["host_id"],
+                                      "players": _players_payload(room)},
+                               exclude_id=my_id)
+                    _broadcast(room, _lobby_obj(code, room))
+            elif kind == "update" and my_code is not None:
+                with rooms_lock:
+                    room = rooms.get(my_code)
+                    if room and my_id in room["info"]:
+                        room["info"][my_id]["skin"] = _clean_skin(msg.get("skin", 0))
+                if room:
+                    _broadcast(room, _lobby_obj(my_code, room))
             elif kind == "msg" and my_code is not None:
                 with rooms_lock:
                     room = rooms.get(my_code)
+                    data = msg.get("data")
+                    if room and isinstance(data, dict) and "skin" in data \
+                            and my_id in room["info"]:
+                        room["info"][my_id]["skin"] = _clean_skin(data.get("skin"))
                 if room:
-                    other = room[1] if room[0] is conn else room[0]
-                    if other is not None:
-                        other.send_json({"type": "msg", "data": msg.get("data")})
+                    _broadcast(room, {"type": "msg", "from": my_id, "data": data},
+                               exclude_id=my_id)
     except (ConnectionError, OSError):
         pass
     finally:
-        if my_code is not None:
+        if my_code is not None and my_id is not None:
             with rooms_lock:
-                room = rooms.pop(my_code, None)
-            if room:
-                other = room[1] if room[0] is conn else room[0]
-                if other is not None and other.alive:
-                    other.send_json({"type": "peer_left"})
+                room = rooms.get(my_code)
+                if room is not None:
+                    room["players"].pop(my_id, None)
+                    room["info"].pop(my_id, None)
+                    if not room["players"]:
+                        rooms.pop(my_code, None)
+                        room = None
+                    elif room["host_id"] == my_id:
+                        room["host_id"] = min(room["players"])
+            if room is not None:
+                print(f"[RELAY] Raum {my_code}: Spieler {my_id} gegangen, "
+                      f"{len(room['players'])} übrig, Host ist Spieler {room['host_id']}",
+                      flush=True)
+                _broadcast(room, {"type": "peer_left", "code": my_code,
+                                  "player_id": my_id, "host_id": room["host_id"],
+                                  "players": _players_payload(room)})
+                _broadcast(room, _lobby_obj(my_code, room))
+            else:
                 print(f"[RELAY] Raum {my_code} geschlossen", flush=True)
         conn.close()
-
 
 def main():
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

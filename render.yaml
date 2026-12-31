@@ -1,0 +1,15 @@
+# Render Blueprint: Fluffycorn Relay-Server (gratis)
+# Dieses Verzeichnis (server/) als GitHub-Repo-Root verwenden,
+# dann erkennt Render diese Datei automatisch.
+services:
+  - type: web
+    name: fluffycorn-relay
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 relay_server.py
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
